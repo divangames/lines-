@@ -164,15 +164,30 @@ def main():
             passed('Old Naive keys revoked; replacement keys work')
             proxy.close(); proxy = None
             row = store.get_client(identifier)
-            small_quota = (row['uploaded']+row['downloaded']+120000)/1024**3
+            small_quota = (row['uploaded']+row['downloaded']+240000)/1024**3
             call('PUT','/api/admin/clients/'+identifier,{**body,'quota_gb':small_quota})
-            time.sleep(4)
-            proxy = ProxyClient(binary,dict(store.get_client(identifier)),regions[0])
-            result = proxy.request('https://speed.cloudflare.com/__down?bytes=2097152',15)
-            proxy.close(); proxy = None
+            # The disconnected edge owns an escrow allowance. An exhausted hub
+            # share can correctly stop while the global status is still active.
+            # Check both real data paths and the combined ceiling instead.
+            time.sleep(6)
+            for region in regions:
+                row = dict(store.get_client(identifier))
+                proxy = ProxyClient(binary,row,region)
+                result = proxy.request('https://speed.cloudflare.com/__down?bytes=2097152',15)
+                proxy.close(); proxy = None
+                assert result.returncode != 0 and len(result.stdout)<2097152, 'Personal quota did not stop Naive traffic: '+region['id']
+                passed('Personal quota stopped an actual Naive transfer: '+region['id'])
+            time.sleep(3)
             row = store.get_client(identifier)
-            assert len(result.stdout)<2097152 and store.status(row)=='limited', 'Personal quota did not stop Naive traffic'
-            passed('Personal quota stopped an actual Naive transfer')
+            assert row['uploaded']+row['downloaded']<=row['quota_bytes'], 'Combined traffic exceeded the personal quota'
+            passed('Combined two-node traffic stayed within the personal quota')
+            call('PUT','/api/admin/clients/'+identifier,{**body,'expires_at':int(time.time())-1})
+            time.sleep(4)
+            for region in regions:
+                proxy = ProxyClient(binary,dict(store.get_client(identifier)),region)
+                assert proxy.request('https://api.ipify.org',6).returncode != 0, 'Expired access connected: '+region['id']
+                proxy.close(); proxy = None
+            passed('Expired Naive access rejected on both nodes')
         finally:
             if proxy: proxy.close()
             if identifier:
